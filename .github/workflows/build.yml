@@ -1,0 +1,109 @@
+name: Echo Box
+
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      tentativo:
+        description: "Numero del tentativo (lascia 1)"
+        default: "1"
+
+permissions:
+  contents: write
+  actions: write
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  # La stessa compilazione chiesta a tre tipi di Mac: basta che se ne liberi uno.
+  # Il primo che finisce pubblica l'installer, gli altri si fermano da soli.
+  mac:
+    name: mac (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15-intel, macos-26-intel, macos-latest]
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: true
+    timeout-minutes: 60
+    steps:
+      - name: Un altro Mac ha gia' finito?
+        run: |
+          if gh release view v1.0 --json body -q .body 2>/dev/null | grep -q "$GITHUB_SHA"; then
+            echo "FATTO=1" >> "$GITHUB_ENV"; echo "Installer gia' pubblicato: niente da fare."
+          fi
+
+      - if: env.FATTO != '1'
+        uses: actions/checkout@v4
+
+      - if: env.FATTO != '1'
+        name: Apri EchoBox.zip
+        run: |
+          ZIP=$(find . -iname "EchoBox*.zip" -not -path "./.git/*" | head -1)
+          if [ -n "$ZIP" ]; then mkdir -p src && ditto -x -k "$ZIP" src; else mkdir -p src && rsync -a --exclude .git --exclude src ./ src/; fi
+          DIR=$(dirname "$(find src -name CMakeLists.txt -not -path "*/__MACOSX/*" | head -1)")
+          echo "DIR=$DIR" >> "$GITHUB_ENV"
+
+      - if: env.FATTO != '1'
+        name: Compila (Apple Silicon + Intel)
+        run: |
+          cmake -S "$DIR" -B build -G Xcode
+          cmake --build build --config Release --target EchoBox_AU -- -quiet
+
+      - if: env.FATTO != '1'
+        name: Firma e controlla con auval
+        run: |
+          AU=$(find build -name "Echo Box.component" -type d | head -1)
+          codesign --force --deep --sign - "$AU"
+          lipo -archs "$AU/Contents/MacOS/Echo Box"
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          ditto "$AU" ~/Library/Audio/Plug-Ins/Components/"Echo Box.component"
+          killall -9 AudioComponentRegistrar || true
+          OK=0
+          for i in 1 2 3; do sleep 5; if auval -v aufx EcBx VaSa; then OK=1; break; fi; done
+          if [ "$OK" = 0 ]; then echo "::warning::auval non ha dato esito positivo: controlla il registro di questo passaggio"; fi
+
+      - if: env.FATTO != '1'
+        name: Crea l'installer
+        run: |
+          mkdir -p root/Library/Audio/Plug-Ins/Components
+          ditto ~/Library/Audio/Plug-Ins/Components/"Echo Box.component" root/Library/Audio/Plug-Ins/Components/"Echo Box.component"
+          pkgbuild --analyze --root root parts.plist
+          /usr/libexec/PlistBuddy -c "Set :0:BundleIsRelocatable false" parts.plist || true
+          pkgbuild --root root --component-plist parts.plist --identifier com.valeriosantolamazza.echobox.pkg --version 1.0 --install-location / EchoBox-1.0.pkg
+
+      - if: env.FATTO != '1'
+        name: Pubblica in Releases
+        run: |
+          fatto() { gh release view v1.0 --json body -q .body 2>/dev/null | grep -q "$GITHUB_SHA"; }
+          if fatto; then echo "Gia' pubblicato da un altro Mac."; exit 0; fi
+          gh release delete v1.0 --yes --cleanup-tag || true
+          gh release create v1.0 EchoBox-1.0.pkg --title "Echo Box 1.0" --target "$GITHUB_SHA" \
+            --notes "Scarica EchoBox-1.0.pkg e fai doppio clic. (build $GITHUB_SHA)" || { sleep 20; fatto; }
+
+  # Controlla il risultato; se nessun Mac era libero, riprova da solo (fino a 6 volte).
+  esito:
+    needs: mac
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Installer pronto?
+        env:
+          N: ${{ inputs.tentativo || '1' }}
+        run: |
+          if gh release view v1.0 --json body -q .body 2>/dev/null | grep -q "$GITHUB_SHA"; then
+            echo "::notice::Installer pronto: pagina del repository > Releases > Echo Box 1.0"; exit 0
+          fi
+          ROTTI=$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest" \
+            --jq '[.jobs[] | select(.name | startswith("mac")) | select((.runner_name // "") != "" and .conclusion == "failure")] | length')
+          if [ "$ROTTI" != "0" ]; then
+            echo "::error::La compilazione e' partita ma si e' fermata: apri il lavoro mac e manda a Claude la schermata dell'errore"; exit 1
+          fi
+          if [ "$N" -lt 6 ]; then
+            gh workflow run build.yml --ref "$GITHUB_REF_NAME" -f tentativo=$((N + 1))
+            echo "::warning::Nessun Mac libero su GitHub: tentativo $((N + 1)) di 6 avviato da solo"
+          else
+            echo "::error::Nessun Mac libero dopo 6 tentativi: riprova piu' tardi con Run workflow"; exit 1
+          fi
